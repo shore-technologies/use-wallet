@@ -11,6 +11,7 @@
  * doesn't clear memory.
  */
 import { PasskeyError } from './errors'
+import { clientSupportsLargeBlob } from './webauthn'
 
 /** Mirrors keystore-core's `Key`: the public description of a stored entry */
 export interface PasskeyVaultKey {
@@ -38,6 +39,12 @@ export interface PasskeyVaultContext {
   largeBlob?: Uint8Array
   /** Whether a `write` was stored, when one was asked for */
   largeBlobWritten?: boolean
+  /**
+   * For `put`: whether the passkey can store a largeBlob, as its authenticator
+   * reported when it was created. Absent when it isn't known, e.g. the passkey
+   * was signed in with, so a `write` is the way to find out.
+   */
+  largeBlobSupported?: boolean
 }
 
 export interface PasskeyVault {
@@ -152,8 +159,11 @@ function unpack(packed: Uint8Array): SealedBlob {
  * With `largeBlob`, the first approval prompt after `put` writes a random key
  * into the passkey's largeBlob and the sealed entry is sealed again under it;
  * from then on each prompt reads the blob back, so a copy of the browser
- * profile isn't enough to open the entry. A provider that declines the write
- * leaves the entry as it is, and isn't asked again until the next `put`.
+ * profile isn't enough to open the entry. Nothing is asked of a browser that
+ * says it doesn't implement the extension, or of a passkey whose authenticator
+ * reported at creation that it can't store a blob (`put`'s context). A
+ * provider that declines the write leaves the entry as it is, and isn't asked
+ * again until the next `put`.
  */
 export class IndexedDbVault implements PasskeyVault {
   private readonly dbName: string
@@ -161,6 +171,9 @@ export class IndexedDbVault implements PasskeyVault {
   private readonly database: Promise<IDBDatabase>
   /** What `extensions` should ask for next, per entry, as last read or written */
   private readonly blobStates = new Map<string, { wrapped: boolean; unsupported: boolean }>()
+  /** What the browser says about the largeBlob extension, once `clientCheck` settles */
+  private clientLargeBlob: boolean | undefined
+  private readonly clientCheck: Promise<void>
 
   constructor(options: IndexedDbVaultOptions = {}) {
     this.dbName = options.dbName ?? DEFAULT_DB_NAME
@@ -168,14 +181,20 @@ export class IndexedDbVault implements PasskeyVault {
     this.database = this.openDatabase()
     // Every method awaits it and reports the failure; don't also report it unhandled
     this.database.catch(() => {})
+    // Settled by the time `put` or `getMeta` returns, so `extensions` can read it synchronously
+    this.clientCheck = this.useLargeBlob
+      ? clientSupportsLargeBlob().then((supported) => {
+          this.clientLargeBlob = supported
+        })
+      : Promise.resolve()
   }
 
   get ready(): Promise<void> {
-    return this.database.then(() => undefined)
+    return Promise.all([this.database, this.clientCheck]).then(() => undefined)
   }
 
   extensions(id: string): { largeBlob?: PasskeyLargeBlobRequest } | undefined {
-    if (!this.useLargeBlob) return undefined
+    if (!this.useLargeBlob || this.clientLargeBlob === false) return undefined
     const state = this.blobStates.get(id)
     if (state?.unsupported) return undefined
     if (state?.wrapped) return { largeBlob: { read: true } }
@@ -194,7 +213,10 @@ export class IndexedDbVault implements PasskeyVault {
         'decrypt'
       ])
       const sealed = await this.seal(key, bytes)
-      const blobUnsupported = this.useLargeBlob && context?.largeBlobWritten === false
+      await this.clientCheck
+      const blobUnsupported =
+        this.useLargeBlob &&
+        (context?.largeBlobSupported === false || context?.largeBlobWritten === false)
       const meta: PasskeyVaultKey = {
         id,
         type: 'bytes',
@@ -251,6 +273,7 @@ export class IndexedDbVault implements PasskeyVault {
   async getMeta(id: string): Promise<PasskeyVaultKey | undefined> {
     let record: VaultRecord | undefined
     try {
+      await this.clientCheck
       record = await this.readRecord(id)
     } catch (error) {
       throw this.asError(error, 'The stored passkey session could not be read.')

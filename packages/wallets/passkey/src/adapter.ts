@@ -77,6 +77,7 @@ import {
   createPasskey,
   evaluatePrf,
   type AssertUserResult,
+  type CreatePasskeyResult,
   type PrfResult
 } from './webauthn'
 
@@ -136,7 +137,8 @@ export interface PasskeySessionOptions {
    * - `'large-blob'`: as `'indexeddb'`, and the key that opens the entry is
    *   kept in the passkey's largeBlob, so each signature needs a passkey
    *   prompt (a `'silent'` confirmation becomes `'presence'`). Falls back to
-   *   `'indexeddb'` with providers that don't support largeBlob.
+   *   `'indexeddb'` when the browser or the passkey's provider doesn't
+   *   support largeBlob; `clientSupportsLargeBlob()` tells about the browser.
    * - a function returning a `PasskeyVault`, e.g. a keystore-web driver
    *
    * Default: `'memory'`
@@ -452,13 +454,15 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
   /**
    * Seal the PRF output in the vault, so the next request opens it with an
    * approval prompt instead of a PRF ceremony. Takes `entropy` and zeroes it.
+   * `context` carries what a `create` ceremony reported about the passkey.
    * A vault that fails leaves the session in memory for this request, and
    * the next one runs a PRF ceremony: slower, never less safe.
    */
   private async enrollKey(
     record: PasskeyRecord,
     entropy: Uint8Array,
-    publicKey: Uint8Array
+    publicKey: Uint8Array,
+    context?: PasskeyVaultContext
   ): Promise<void> {
     const vault = this.getVault()
     if (!vault) {
@@ -469,7 +473,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     const id = vaultId(record.address)
     try {
       await this.vaultCleanup
-      const key = await vault.put(id, { kind: 'bytes', bytes: entropy })
+      const key = await vault.put(id, { kind: 'bytes', bytes: entropy }, context)
       const now = Date.now()
       key.publicKey = new Uint8Array(publicKey)
       key.metadata = { ...key.metadata, createdAt: now, usedAt: now }
@@ -611,16 +615,22 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
 
     let result: PrfResult | undefined
     let entropy: Uint8Array | undefined
+    let created: CreatePasskeyResult | undefined
     try {
       // The first ceremony starts before any await (WebKit drops the user gesture)
       if (args?.create) {
-        const credentialId = await createPasskey({
+        created = await createPasskey({
           rpId,
           rpName: this.rpName,
           userName: args.userName ?? this.options.userName ?? `${this.rpName} account`
         })
         // Scope to the new credential so the picker can't bind a sibling passkey
-        result = await evaluatePrf({ rpId, prfInput: input, secondInput, credentialId })
+        result = await evaluatePrf({
+          rpId,
+          prfInput: input,
+          secondInput,
+          credentialId: created.credentialId
+        })
       } else {
         result = await evaluatePrf({ rpId, prfInput: input, secondInput })
       }
@@ -645,7 +655,12 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       }
       saveRecord(record)
       if (entropy) {
-        await this.enrollKey(record, entropy, publicKey)
+        // A new passkey said whether it can hold a largeBlob; one signed in with didn't
+        const vaultContext =
+          created?.largeBlobSupported !== undefined
+            ? { largeBlobSupported: created.largeBlobSupported }
+            : undefined
+        await this.enrollKey(record, entropy, publicKey, vaultContext)
         entropy = undefined
       }
       this.release()

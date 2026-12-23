@@ -46,23 +46,54 @@ function wipe(buffer: ArrayBuffer | ArrayBufferView): void {
   view.fill(0)
 }
 
+/**
+ * Whether this browser implements the largeBlob extension: what
+ * `getClientCapabilities` says (Chrome 133, Safari 17.4, Firefox 135), or
+ * `undefined` when it can't say. `false` means a largeBlob request would be
+ * dropped before it reached the passkey, so there's no point asking. `true`
+ * doesn't mean the passkey's provider stores blobs: only iCloud Keychain and
+ * Google Password Manager do, and the first write finds out.
+ */
+export async function clientSupportsLargeBlob(): Promise<boolean | undefined> {
+  const PublicKeyCredential = globalThis.PublicKeyCredential
+  if (typeof PublicKeyCredential?.getClientCapabilities !== 'function') return undefined
+  try {
+    const supported = (await PublicKeyCredential.getClientCapabilities())['extension:largeBlob']
+    // An absent key says nothing (the spec lets a client omit keys); only a boolean does
+    return typeof supported === 'boolean' ? supported : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export interface CreatePasskeyParams {
   rpId: string
   rpName: string
   userName: string
 }
 
+export interface CreatePasskeyResult {
+  credentialId: Uint8Array
+  /**
+   * Whether the passkey can store a largeBlob, as its authenticator reported
+   * (`largeBlob.supported`); `undefined` when it reported nothing, e.g. in a
+   * browser without the extension
+   */
+  largeBlobSupported?: boolean
+}
+
 /**
- * Create a discoverable passkey with the PRF extension enabled. Returns its
- * credential ID. The create-time `prf.enabled` flag is unreliable (1Password
- * on iOS returns `{}`, Windows Hello reports `false` but works), so callers
- * confirm PRF support with a scoped `evaluatePrf` right after.
+ * Create a discoverable passkey with the PRF extension enabled, and largeBlob
+ * support if the authenticator has it. Returns its credential ID. The
+ * create-time `prf.enabled` flag is unreliable (1Password on iOS returns `{}`,
+ * Windows Hello reports `false` but works), so callers confirm PRF support
+ * with a scoped `evaluatePrf` right after.
  */
 export function createPasskey({
   rpId,
   rpName,
   userName
-}: CreatePasskeyParams): Promise<Uint8Array> {
+}: CreatePasskeyParams): Promise<CreatePasskeyResult> {
   let pending: Promise<Credential | null>
   try {
     pending = getCredentials().create({
@@ -92,7 +123,12 @@ export function createPasskey({
       if (!(credential instanceof PublicKeyCredential)) {
         throw new PasskeyError('cancelled', 'No passkey was created.')
       }
-      return copy(credential.rawId)
+      const largeBlob = credential.getClientExtensionResults().largeBlob
+      return {
+        credentialId: copy(credential.rawId),
+        largeBlobSupported:
+          typeof largeBlob?.supported === 'boolean' ? largeBlob.supported : undefined
+      }
     },
     (error) => {
       throw toPasskeyError(error)

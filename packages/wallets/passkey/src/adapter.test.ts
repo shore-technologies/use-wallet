@@ -95,6 +95,9 @@ const unhex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'))
 // ---------- Fake authenticator ------------------------------------- //
 
 class FakePublicKeyCredential {
+  /** The browser's `getClientCapabilities`; absent in browsers before 2025 */
+  static getClientCapabilities?: () => Promise<Record<string, boolean>>
+
   constructor(
     public rawId: ArrayBuffer,
     private extensions: AuthenticationExtensionsClientOutputs
@@ -108,6 +111,8 @@ class FakePublicKeyCredential {
 interface Authenticator {
   supportsPrf: boolean
   supportsLargeBlob?: boolean
+  /** What `create` reports as `largeBlob.supported`; nothing when absent, as a browser without the extension */
+  largeBlobAtCreate?: boolean
   /** The PRF output for an `eval.first` input */
   prfOutput: (input: Uint8Array) => Uint8Array
   failWith?: Error
@@ -145,7 +150,11 @@ const credentials = {
     createCalls.push(options)
     if (authenticator.failWith) throw authenticator.failWith
     if (authenticator.returnNull) return null
-    return new FakePublicKeyCredential(toBuffer(NEW_CREDENTIAL_ID), {})
+    const { largeBlobAtCreate } = authenticator
+    return new FakePublicKeyCredential(
+      toBuffer(NEW_CREDENTIAL_ID),
+      largeBlobAtCreate === undefined ? {} : { largeBlob: { supported: largeBlobAtCreate } }
+    )
   }),
   get: vi.fn((options: CredentialRequestOptions) => {
     if (authenticator.syncThrow) throw authenticator.syncThrow
@@ -333,6 +342,7 @@ describe('PasskeyAdapter', () => {
     getCalls = []
     createCalls = []
     FakeKeyStore.instances.length = 0
+    FakePublicKeyCredential.getClientCapabilities = undefined
 
     vi.stubGlobal('localStorage', mockLocalStorage)
     vi.stubGlobal('navigator', { credentials })
@@ -1238,6 +1248,73 @@ describe('PasskeyAdapter', () => {
         await reloaded.signTransactions([makePayment(ADDRESS)])
         expect(getCalls).toHaveLength(0)
       })
+
+      it("doesn't try a passkey that reported no largeBlob support when it was created", async () => {
+        authenticator.supportsLargeBlob = false
+        authenticator.largeBlobAtCreate = false
+        const wallet = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await wallet.connect({ create: true })
+        expect(createCalls).toHaveLength(1)
+        getCalls = []
+
+        // No write attempt, so 'silent' is honoured from the first signature
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(getCalls).toHaveLength(0)
+
+        const reloaded = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await reloaded.resumeSession()
+        await reloaded.signTransactions([makePayment(ADDRESS)])
+        expect(getCalls).toHaveLength(0)
+      })
+
+      it('writes to a passkey that reported largeBlob support when it was created', async () => {
+        authenticator.largeBlobAtCreate = true
+        const wallet = createWallet(accessor, options)
+        await wallet.connect({ create: true })
+        getCalls = []
+
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(largeBlobOf(bareCalls()[0])).toHaveProperty('write')
+        expect(largeBlobData.size).toBe(1)
+      })
+
+      it('asks nothing of a browser that says it lacks the extension', async () => {
+        FakePublicKeyCredential.getClientCapabilities = async () => ({
+          'extension:largeBlob': false,
+          'extension:prf': true
+        })
+        const wallet = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await wallet.connect()
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(getCalls).toHaveLength(0)
+        expect(wallet.isUnlocked).toBe(true)
+
+        // The entry isn't marked: it's the browser, not the passkey
+        const reloaded = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await reloaded.resumeSession()
+        await reloaded.signTransactions([makePayment(ADDRESS)])
+        expect(getCalls).toHaveLength(0)
+      })
+
+      it.each([
+        ['says it has the extension', { 'extension:largeBlob': true }],
+        ["doesn't mention it", { 'extension:prf': true }]
+      ])('tries the write when the browser %s', async (_name, capabilities) => {
+        FakePublicKeyCredential.getClientCapabilities = async () => capabilities
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        getCalls = []
+
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(largeBlobOf(bareCalls()[0])).toHaveProperty('write')
+        expect(largeBlobData.size).toBe(1)
+      })
     })
 
     it('uses a custom vault from the factory', async () => {
@@ -1250,10 +1327,12 @@ describe('PasskeyAdapter', () => {
 
       await wallet.connect()
       expect(factory).toHaveBeenCalledTimes(1)
-      expect(put).toHaveBeenCalledWith(vaultId(ADDRESS), {
-        kind: 'bytes',
-        bytes: expect.any(Uint8Array)
-      })
+      // No context: a passkey signed in with reports nothing about largeBlob
+      expect(put).toHaveBeenCalledWith(
+        vaultId(ADDRESS),
+        { kind: 'bytes', bytes: expect.any(Uint8Array) },
+        undefined
+      )
       // The adapter handed the vault its only copy, zeroed by `put`
       expect(put.mock.calls[0][1].bytes).toEqual(new Uint8Array(32))
       expect(await storedEntry()).toBeUndefined()

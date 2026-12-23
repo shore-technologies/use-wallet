@@ -80,4 +80,68 @@ describe('IndexedDbVault', () => {
     await vault.put(ID, { kind: 'bytes', bytes: new Uint8Array([9]) })
     expect(vault.extensions(ID)?.largeBlob).toHaveProperty('write')
   })
+
+  it("asks nothing of a passkey that couldn't store a blob when it was created", async () => {
+    const vault = new IndexedDbVault({ largeBlob: true })
+    await vault.put(
+      ID,
+      { kind: 'bytes', bytes: new Uint8Array([1]) },
+      { largeBlobSupported: false }
+    )
+    expect(vault.extensions(ID)).toBeUndefined()
+
+    // Known after a reload too
+    const reloaded = new IndexedDbVault({ largeBlob: true })
+    expect(await reloaded.getMeta(ID)).toBeDefined()
+    expect(reloaded.extensions(ID)).toBeUndefined()
+
+    await vault.put(ID, { kind: 'bytes', bytes: new Uint8Array([2]) }, { largeBlobSupported: true })
+    expect(vault.extensions(ID)?.largeBlob).toHaveProperty('write')
+  })
+
+  describe('with getClientCapabilities', () => {
+    const stubCapabilities = (capabilities: Record<string, boolean> | Error) => {
+      vi.stubGlobal('PublicKeyCredential', {
+        getClientCapabilities: () =>
+          capabilities instanceof Error
+            ? Promise.reject(capabilities)
+            : Promise.resolve(capabilities)
+      })
+    }
+
+    it('asks nothing of a browser without the extension', async () => {
+      stubCapabilities({ 'extension:largeBlob': false, 'extension:prf': true })
+      const vault = new IndexedDbVault({ largeBlob: true })
+      await vault.put(ID, { kind: 'bytes', bytes: new Uint8Array([1]) })
+      expect(vault.extensions(ID)).toBeUndefined()
+
+      const reloaded = new IndexedDbVault({ largeBlob: true })
+      await reloaded.getMeta(ID)
+      expect(reloaded.extensions(ID)).toBeUndefined()
+
+      // Nothing is recorded against the entry: a browser that gains the extension asks
+      stubCapabilities({ 'extension:largeBlob': true })
+      const upgraded = new IndexedDbVault({ largeBlob: true })
+      await upgraded.getMeta(ID)
+      expect(upgraded.extensions(ID)?.largeBlob).toHaveProperty('write')
+    })
+
+    it.each([
+      ['says it has the extension', { 'extension:largeBlob': true }],
+      ["doesn't mention it", { 'extension:prf': true }],
+      ["can't be asked", new Error('SecurityError')]
+    ])('asks for a write when the browser %s', async (_name, capabilities) => {
+      stubCapabilities(capabilities)
+      const vault = new IndexedDbVault({ largeBlob: true })
+      await vault.put(ID, { kind: 'bytes', bytes: new Uint8Array([1]) })
+      expect(vault.extensions(ID)?.largeBlob).toHaveProperty('write')
+    })
+
+    it('is settled by ready', async () => {
+      stubCapabilities({ 'extension:largeBlob': false })
+      const vault = new IndexedDbVault({ largeBlob: true })
+      await vault.ready
+      expect(vault.extensions(ID)).toBeUndefined()
+    })
+  })
 })

@@ -47,6 +47,7 @@ export {
   prfInput
 } from './derivation'
 export { LOCAL_STORAGE_PASSKEY_KEY } from './record'
+export { clientSupportsLargeBlob } from './webauthn'
 export { IndexedDbVault, createVault, vaultId } from './vault'
 export type {
   IndexedDbVaultOptions,
