@@ -20,7 +20,14 @@ import { passkey } from './index'
 import { appSecretInput, prfInput } from './derivation'
 import { WorkerKeyStore, type PasskeyKeyStore } from './key-store'
 import { LOCAL_STORAGE_PASSKEY_KEY, loadRecord } from './record'
-import { IndexedDbVault, vaultId, type PasskeyVault } from './vault'
+import {
+  IndexedDbVault,
+  vaultId,
+  type PasskeyVault,
+  type PasskeyVaultContext,
+  type PasskeyVaultKey,
+  type PasskeyVaultMaterial
+} from './vault'
 import { evaluatePrf } from './webauthn'
 
 // Stand in for the worker key store with the same derivation, run in Node
@@ -1083,7 +1090,7 @@ describe('PasskeyAdapter', () => {
       })
 
       it('expires after maxAgeMs, with the timer kept by the adapter', async () => {
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
         try {
           const onLock = vi.fn()
           const wallet = createWallet(accessor, {
@@ -1096,6 +1103,31 @@ describe('PasskeyAdapter', () => {
           await vi.advanceTimersByTimeAsync(59_000)
           expect(wallet.isUnlocked).toBe(true)
           await vi.advanceTimersByTimeAsync(1_000)
+          expect(wallet.isUnlocked).toBe(false)
+          expect(onLock).toHaveBeenCalledWith('max-age')
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+
+      it('does not expire a long maxAgeMs session at the browser timer limit', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+        try {
+          const onLock = vi.fn()
+          const maxAgeMs = 30 * 24 * 60 * 60 * 1000
+          const wallet = createWallet(accessor, {
+            session: { storage: 'indexeddb', maxAgeMs },
+            onLock
+          })
+          await wallet.connect()
+
+          await vi.advanceTimersByTimeAsync(2_147_483_647)
+          expect(wallet.isUnlocked).toBe(true)
+          expect(onLock).not.toHaveBeenCalled()
+
+          await vi.advanceTimersByTimeAsync(maxAgeMs - 2_147_483_647 - 1)
+          expect(wallet.isUnlocked).toBe(true)
+          await vi.advanceTimersByTimeAsync(1)
           expect(wallet.isUnlocked).toBe(false)
           expect(onLock).toHaveBeenCalledWith('max-age')
         } finally {
@@ -1334,7 +1366,11 @@ describe('PasskeyAdapter', () => {
         undefined
       )
       // The adapter handed the vault its only copy, zeroed by `put`
-      expect(put.mock.calls[0][1].bytes).toEqual(new Uint8Array(32))
+      const storedMaterial = put.mock.calls[0][1]
+      expect(storedMaterial.kind).toBe('bytes')
+      if (storedMaterial.kind === 'bytes') {
+        expect(storedMaterial.bytes).toEqual(new Uint8Array(32))
+      }
       expect(await storedEntry()).toBeUndefined()
 
       await wallet.signTransactions([makePayment(ADDRESS)])
@@ -1347,6 +1383,79 @@ describe('PasskeyAdapter', () => {
 
       wallet.lock()
       await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(vaultId(ADDRESS)))
+    })
+
+    it('works with a keystore-core-shaped driver that returns void and material wrappers', async () => {
+      const materials = new Map<string, Uint8Array>()
+      const metadata = new Map<string, PasskeyVaultKey>()
+      const putCalls: { id: string; material: PasskeyVaultMaterial }[] = []
+      const useCalls: string[] = []
+      const put: PasskeyVault['put'] = async (id, material) => {
+        putCalls.push({ id, material })
+        if (material.kind !== 'bytes') throw new Error('Expected byte material')
+        materials.set(id, new Uint8Array(material.bytes))
+        material.bytes.fill(0)
+      }
+      const use: PasskeyVault['use'] = async <T>(
+        id: string,
+        _context: PasskeyVaultContext | undefined,
+        callback: (material: PasskeyVaultMaterial) => T | Promise<T>
+      ): Promise<T> => {
+        useCalls.push(id)
+        const bytes = materials.get(id)
+        if (!bytes) throw new Error('Missing material')
+        const temporary = new Uint8Array(bytes)
+        try {
+          return await callback({ kind: 'bytes', bytes: temporary })
+        } finally {
+          temporary.fill(0)
+        }
+      }
+      const remove = vi.fn(async (id: string) => {
+        materials.get(id)?.fill(0)
+        materials.delete(id)
+        metadata.delete(id)
+      })
+      const putMeta = vi.fn(async (key: PasskeyVaultKey) => {
+        metadata.set(key.id, { ...key, metadata: { ...key.metadata } })
+      })
+      const getMeta = vi.fn(async (id: string) => metadata.get(id))
+      const driver: PasskeyVault = { put, use, remove, putMeta, getMeta }
+      const factory = vi.fn(() => driver)
+      const wallet = createWallet(accessor, { session: { storage: factory } })
+
+      await wallet.connect()
+      const expectedId = vaultId(ADDRESS)
+      expect(putCalls).toHaveLength(1)
+      expect(putCalls[0]?.id).toBe(expectedId)
+      expect(putCalls[0]?.material.kind).toBe('bytes')
+      if (putCalls[0]?.material.kind === 'bytes') {
+        expect(putCalls[0].material.bytes).toEqual(new Uint8Array(32))
+      }
+      expect(putMeta).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: expectedId,
+          type: 'secret-key',
+          algorithm: 'raw',
+          extractable: false,
+          metadata: expect.objectContaining({
+            storage: 'bytes',
+            purpose: 'use-wallet-passkey-session'
+          })
+        })
+      )
+      getCalls = []
+      await wallet.signTransactions([makePayment(ADDRESS)])
+      expect(useCalls).toHaveLength(1)
+
+      const reloaded = createWallet(accessor, { session: { storage: factory } })
+      await reloaded.resumeSession()
+      await reloaded.signTransactions([makePayment(ADDRESS)])
+      expect(useCalls).toHaveLength(2)
+
+      reloaded.lock()
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(expectedId))
+      expect(materials.has(expectedId)).toBe(false)
     })
 
     it('works without extensions on the vault', async () => {

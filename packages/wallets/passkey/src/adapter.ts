@@ -85,6 +85,7 @@ const ICON = `data:image/svg+xml;base64,${btoa(icon)}`
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
 const DEFAULT_MAX_AGE_MS = 60 * 60 * 1000
+const MAX_TIMEOUT_DELAY = 2_147_483_647
 
 /**
  * How to confirm a signing request while a session is unlocked:
@@ -413,17 +414,26 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     const createdAt = typeof metadata.createdAt === 'number' ? metadata.createdAt : now
     const usedAt = typeof metadata.usedAt === 'number' ? metadata.usedAt : createdAt
     if (maxAgeMs > 0) {
-      this.maxAgeTimer = setTimeout(
-        () => this.expireEnrollment('max-age'),
-        Math.max(0, createdAt + maxAgeMs - now)
-      )
+      this.armExpiry('max-age', createdAt + maxAgeMs)
     }
     if (idleTimeoutMs > 0) {
-      this.idleTimer = setTimeout(
-        () => this.expireEnrollment('idle'),
-        Math.max(0, usedAt + idleTimeoutMs - now)
-      )
+      this.armExpiry('idle', usedAt + idleTimeoutMs)
     }
+  }
+
+  private armExpiry(reason: 'idle' | 'max-age', dueAt: number): void {
+    const timer = setTimeout(
+      () => {
+        if (Date.now() >= dueAt) {
+          this.expireEnrollment(reason)
+        } else {
+          this.armExpiry(reason, dueAt)
+        }
+      },
+      Math.min(MAX_TIMEOUT_DELAY, Math.max(0, dueAt - Date.now()))
+    )
+    if (reason === 'idle') this.idleTimer = timer
+    else this.maxAgeTimer = timer
   }
 
   private expireEnrollment(reason: 'idle' | 'max-age'): void {
@@ -473,10 +483,24 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     const id = vaultId(record.address)
     try {
       await this.vaultCleanup
-      const key = await vault.put(id, { kind: 'bytes', bytes: entropy }, context)
+      await vault.put(id, { kind: 'bytes', bytes: entropy }, context)
       const now = Date.now()
-      key.publicKey = new Uint8Array(publicKey)
-      key.metadata = { ...key.metadata, createdAt: now, usedAt: now }
+      const key: PasskeyVaultKey = {
+        id,
+        type: 'secret-key',
+        algorithm: 'raw',
+        keyUsages: [],
+        extractable: false,
+        publicKey: new Uint8Array(publicKey),
+        version: 1,
+        metadata: {
+          storage: 'bytes',
+          purpose: 'use-wallet-passkey-session',
+          name: this.metadata.name,
+          createdAt: now,
+          usedAt: now
+        }
+      }
       await vault.putMeta(key)
       this.enrolledId = id
       this.enrolledMeta = key
@@ -1160,7 +1184,15 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       }
       let publicKey: Uint8Array
       try {
-        publicKey = await vault.use(id, context, (bytes) => keyStore.unlock(bytes))
+        publicKey = await vault.use(id, context, (material) => {
+          if (material.kind !== 'bytes') {
+            throw new PasskeyError(
+              'key-store-failed',
+              'The stored passkey session is not byte material.'
+            )
+          }
+          return keyStore.unlock(material.bytes)
+        })
       } catch (error: any) {
         this.logger.error('Error opening the stored session:', error.message)
         this.dropKey()

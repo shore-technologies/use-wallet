@@ -18,16 +18,18 @@ export interface PasskeyVaultKey {
   id: string
   type: string
   algorithm: string
+  keyUsages?: KeyUsage[]
   extractable: boolean
+  format?: string
   publicKey?: Uint8Array
   metadata?: Record<string, unknown>
+  version?: number
 }
 
-/** Mirrors keystore-core's `DriverMaterial`: the bytes to seal */
-export interface PasskeyVaultMaterial {
-  kind: 'bytes'
-  bytes: Uint8Array
-}
+/** Mirrors keystore-core's `DriverMaterial`; this vault stores byte material. */
+export type PasskeyVaultMaterial =
+  | { kind: 'bytes'; bytes: Uint8Array }
+  | { kind: 'cryptokey'; privateKey: CryptoKey; publicKey?: CryptoKey }
 
 /** What an approval prompt asks of the passkey's largeBlob */
 export type PasskeyLargeBlobRequest = { read: true } | { write: Uint8Array }
@@ -48,17 +50,13 @@ export interface PasskeyVaultContext {
 }
 
 export interface PasskeyVault {
-  /** Seal `material.bytes` under `id`, replacing any entry. Zeroes the bytes. */
-  put(
-    id: string,
-    material: PasskeyVaultMaterial,
-    context?: PasskeyVaultContext
-  ): Promise<PasskeyVaultKey>
-  /** Open the entry and run `callback` with its bytes, zeroed once it settles */
+  /** Seal byte material under `id`, replacing any entry. Zeroes the bytes. */
+  put(id: string, material: PasskeyVaultMaterial, context?: PasskeyVaultContext): Promise<void>
+  /** Open the entry and run `callback` with its material, zeroed once it settles */
   use<T>(
     id: string,
     context: PasskeyVaultContext | undefined,
-    callback: (bytes: Uint8Array) => T | Promise<T>
+    callback: (material: PasskeyVaultMaterial) => T | Promise<T>
   ): Promise<T>
   remove(id: string): Promise<void>
   getMeta(id: string): Promise<PasskeyVaultKey | undefined>
@@ -95,9 +93,11 @@ interface VaultRecord {
   sealed?: SealedBlob
   /** `sealed`, packed and sealed again under the key in the passkey's largeBlob */
   wrapped?: SealedBlob
+  /** Pending largeBlob key, sealed under `key` so every tab writes the same key */
+  pendingBlobKey?: SealedBlob
   /** The passkey's provider declined a largeBlob write; don't ask again */
   blobUnsupported: boolean
-  meta: PasskeyVaultKey
+  meta?: PasskeyVaultKey
 }
 
 const DEFAULT_DB_NAME = '@txnlab/use-wallet:passkey-vault:v1'
@@ -170,7 +170,10 @@ export class IndexedDbVault implements PasskeyVault {
   private readonly useLargeBlob: boolean
   private readonly database: Promise<IDBDatabase>
   /** What `extensions` should ask for next, per entry, as last read or written */
-  private readonly blobStates = new Map<string, { wrapped: boolean; unsupported: boolean }>()
+  private readonly blobStates = new Map<
+    string,
+    { wrapped: boolean; unsupported: boolean; pendingBlobKey?: Uint8Array<ArrayBuffer> }
+  >()
   /** What the browser says about the largeBlob extension, once `clientCheck` settles */
   private clientLargeBlob: boolean | undefined
   private readonly clientCheck: Promise<void>
@@ -196,48 +199,54 @@ export class IndexedDbVault implements PasskeyVault {
   extensions(id: string): { largeBlob?: PasskeyLargeBlobRequest } | undefined {
     if (!this.useLargeBlob || this.clientLargeBlob === false) return undefined
     const state = this.blobStates.get(id)
-    if (state?.unsupported) return undefined
-    if (state?.wrapped) return { largeBlob: { read: true } }
-    return { largeBlob: { write: randomBytes(LARGE_BLOB_KEY_LENGTH) } }
+    if (!state || state.unsupported) return undefined
+    if (state.wrapped) return { largeBlob: { read: true } }
+    if (!state.pendingBlobKey) return undefined
+    return { largeBlob: { write: copyBytes(state.pendingBlobKey) } }
   }
 
   async put(
     id: string,
     material: PasskeyVaultMaterial,
     context?: PasskeyVaultContext
-  ): Promise<PasskeyVaultKey> {
-    const { bytes } = material
+  ): Promise<void> {
+    const bytes = material.kind === 'bytes' ? material.bytes : undefined
+    let pendingBlobKey: Uint8Array<ArrayBuffer> | undefined
     try {
+      if (!bytes) {
+        throw new PasskeyError('key-store-failed', 'This vault only stores byte material.')
+      }
       const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
         'encrypt',
         'decrypt'
       ])
       const sealed = await this.seal(key, bytes)
       await this.clientCheck
-      const blobUnsupported =
-        this.useLargeBlob &&
-        (context?.largeBlobSupported === false || context?.largeBlobWritten === false)
-      const meta: PasskeyVaultKey = {
-        id,
-        type: 'bytes',
-        algorithm: 'AES-GCM',
-        extractable: false,
-        metadata: {}
+      const blobUnsupported = this.useLargeBlob && context?.largeBlobSupported === false
+      if (this.useLargeBlob && !blobUnsupported) {
+        pendingBlobKey = randomBytes(LARGE_BLOB_KEY_LENGTH)
       }
-      await this.writeRecord({ id, key, sealed, blobUnsupported, meta })
-      this.blobStates.set(id, { wrapped: false, unsupported: blobUnsupported })
-      return meta
+      const record: VaultRecord = { id, key, sealed, blobUnsupported }
+      if (pendingBlobKey) record.pendingBlobKey = await this.seal(key, pendingBlobKey)
+      await this.writeRecord(record)
+      this.setBlobState(id, {
+        wrapped: false,
+        unsupported: blobUnsupported,
+        pendingBlobKey
+      })
+      pendingBlobKey = undefined
     } catch (error) {
       throw this.asError(error, 'The passkey session could not be stored.')
     } finally {
-      bytes.fill(0)
+      bytes?.fill(0)
+      pendingBlobKey?.fill(0)
     }
   }
 
   async use<T>(
     id: string,
     context: PasskeyVaultContext | undefined,
-    callback: (bytes: Uint8Array) => T | Promise<T>
+    callback: (material: PasskeyVaultMaterial) => T | Promise<T>
   ): Promise<T> {
     let bytes: Uint8Array<ArrayBuffer> | undefined
     try {
@@ -247,7 +256,7 @@ export class IndexedDbVault implements PasskeyVault {
       bytes = await this.open(record, context)
       const request = context?.request?.largeBlob
       if (request && 'write' in request) await this.recordWrite(record, request.write, context)
-      return await callback(bytes)
+      return await callback({ kind: 'bytes', bytes })
     } catch (error) {
       throw this.asError(error, 'The stored passkey session could not be opened.')
     } finally {
@@ -259,7 +268,7 @@ export class IndexedDbVault implements PasskeyVault {
   }
 
   async remove(id: string): Promise<void> {
-    this.blobStates.delete(id)
+    this.clearBlobState(id)
     try {
       const db = await this.database
       const transaction = db.transaction(STORE_NAME, 'readwrite')
@@ -279,11 +288,11 @@ export class IndexedDbVault implements PasskeyVault {
       throw this.asError(error, 'The stored passkey session could not be read.')
     }
     if (!record) {
-      this.blobStates.delete(id)
+      this.clearBlobState(id)
       return undefined
     }
-    this.blobStates.set(id, { wrapped: !!record.wrapped, unsupported: record.blobUnsupported })
-    return copyMeta(record.meta)
+    await this.cacheBlobState(record)
+    return record.meta ? copyMeta(record.meta) : undefined
   }
 
   async putMeta(key: PasskeyVaultKey): Promise<void> {
@@ -332,13 +341,17 @@ export class IndexedDbVault implements PasskeyVault {
       }
       return this.unseal(record.key, record.sealed)
     }
-    if (!context?.largeBlob) {
+    const request = context?.request?.largeBlob
+    const largeBlob =
+      context?.largeBlob ??
+      (context?.largeBlobWritten && request && 'write' in request ? request.write : undefined)
+    if (!largeBlob) {
       throw new PasskeyError(
         'key-store-failed',
         "The stored passkey session needs the passkey's largeBlob, which the prompt didn't return."
       )
     }
-    const outerKey = await this.importBlobKey(context.largeBlob)
+    const outerKey = await this.importBlobKey(largeBlob)
     const packed = await this.unseal(outerKey, record.wrapped)
     let sealed: SealedBlob
     try {
@@ -366,11 +379,21 @@ export class IndexedDbVault implements PasskeyVault {
   ): Promise<void> {
     if (!context?.largeBlobWritten) {
       record.blobUnsupported = true
+      if (record.pendingBlobKey) wipe(record.pendingBlobKey)
+      delete record.pendingBlobKey
       await this.writeRecord(record)
-      this.blobStates.set(record.id, { wrapped: !!record.wrapped, unsupported: true })
+      this.setBlobState(record.id, { wrapped: !!record.wrapped, unsupported: true })
       return
     }
-    if (!record.sealed) return // already wrapped under an earlier key, which this write replaced
+    if (!record.sealed) {
+      if (!record.wrapped) {
+        throw new PasskeyError('key-store-failed', 'The stored passkey session is malformed.')
+      }
+      if (record.pendingBlobKey) wipe(record.pendingBlobKey)
+      delete record.pendingBlobKey
+      this.setBlobState(record.id, { wrapped: true, unsupported: false })
+      return // another tab wrapped the entry with this same pending key
+    }
     const outerKey = await this.importBlobKey(blobKey)
     const packed = pack(record.sealed)
     try {
@@ -380,9 +403,36 @@ export class IndexedDbVault implements PasskeyVault {
     }
     wipe(record.sealed)
     delete record.sealed
+    if (record.pendingBlobKey) wipe(record.pendingBlobKey)
+    delete record.pendingBlobKey
     record.blobUnsupported = false
     await this.writeRecord(record)
-    this.blobStates.set(record.id, { wrapped: true, unsupported: false })
+    this.setBlobState(record.id, { wrapped: true, unsupported: false })
+  }
+
+  private setBlobState(
+    id: string,
+    state: { wrapped: boolean; unsupported: boolean; pendingBlobKey?: Uint8Array<ArrayBuffer> }
+  ): void {
+    this.clearBlobState(id)
+    this.blobStates.set(id, state)
+  }
+
+  private clearBlobState(id: string): void {
+    this.blobStates.get(id)?.pendingBlobKey?.fill(0)
+    this.blobStates.delete(id)
+  }
+
+  private async cacheBlobState(record: VaultRecord): Promise<void> {
+    if (record.wrapped || record.blobUnsupported || !record.pendingBlobKey) {
+      this.setBlobState(record.id, {
+        wrapped: !!record.wrapped,
+        unsupported: record.blobUnsupported
+      })
+      return
+    }
+    const pendingBlobKey = await this.unseal(record.key, record.pendingBlobKey)
+    this.setBlobState(record.id, { wrapped: false, unsupported: false, pendingBlobKey })
   }
 
   private async importBlobKey(bytes: Uint8Array): Promise<CryptoKey> {
@@ -451,6 +501,7 @@ export class IndexedDbVault implements PasskeyVault {
 function copyMeta(key: PasskeyVaultKey): PasskeyVaultKey {
   return {
     ...key,
+    keyUsages: key.keyUsages ? [...key.keyUsages] : undefined,
     publicKey: key.publicKey ? copyBytes(key.publicKey) : undefined,
     metadata: key.metadata ? { ...key.metadata } : undefined
   }
