@@ -7,6 +7,7 @@ import type {
   PasskeyOptions,
   PasskeyRecoveryPhrase,
   PasskeySessionOptions,
+  PasskeyStorage,
   PasskeySigningRequest
 } from './adapter'
 import { assertValidAppSecretLabel, assertValidContext } from './derivation'
@@ -46,6 +47,15 @@ export {
   prfInput
 } from './derivation'
 export { LOCAL_STORAGE_PASSKEY_KEY } from './record'
+export { IndexedDbVault, createVault, vaultId } from './vault'
+export type {
+  IndexedDbVaultOptions,
+  PasskeyLargeBlobRequest,
+  PasskeyVault,
+  PasskeyVaultContext,
+  PasskeyVaultKey,
+  PasskeyVaultMaterial
+} from './vault'
 export type {
   PasskeyAppSecretOptions,
   PasskeyConfirmation,
@@ -54,5 +64,6 @@ export type {
   PasskeyOptions,
   PasskeyRecoveryPhrase,
   PasskeySessionOptions,
+  PasskeyStorage,
   PasskeySigningRequest
 }

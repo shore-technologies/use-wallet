@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import algosdk from 'algosdk'
 import canonicalize from 'canonicalize'
 import { generateKey, verifyCompressed } from 'falcon-1024'
+import { IDBFactory } from 'fake-indexeddb'
 import {
   ScopeType,
   decodeEmptySignature,
@@ -19,6 +20,7 @@ import { passkey } from './index'
 import { appSecretInput, prfInput } from './derivation'
 import { WorkerKeyStore, type PasskeyKeyStore } from './key-store'
 import { LOCAL_STORAGE_PASSKEY_KEY, loadRecord } from './record'
+import { IndexedDbVault, vaultId, type PasskeyVault } from './vault'
 import { evaluatePrf } from './webauthn'
 
 // Stand in for the worker key store with the same derivation, run in Node
@@ -105,6 +107,7 @@ class FakePublicKeyCredential {
 
 interface Authenticator {
   supportsPrf: boolean
+  supportsLargeBlob?: boolean
   /** The PRF output for an `eval.first` input */
   prfOutput: (input: Uint8Array) => Uint8Array
   failWith?: Error
@@ -133,6 +136,7 @@ const defaultPrfOutput = (input: Uint8Array) =>
 let authenticator: Authenticator
 let getCalls: CredentialRequestOptions[]
 let createCalls: CredentialCreationOptions[]
+let largeBlobData: Map<string, Uint8Array>
 
 const toBuffer = (bytes: Uint8Array) => new Uint8Array(bytes).buffer
 
@@ -158,11 +162,24 @@ async function fakeGet(options: CredentialRequestOptions) {
   const publicKey = options.publicKey!
   const allowed = publicKey.allowCredentials?.[0]?.id as Uint8Array | undefined
   const rawId = authenticator.rawId ?? (allowed ? new Uint8Array(allowed) : CREDENTIAL_ID)
+  // The passkey's largeBlob, per credential; a provider without support declines writes
+  const blobId = Array.from(rawId).join(',')
+  const largeBlob = publicKey.extensions?.largeBlob
+  const extensionResults: AuthenticationExtensionsClientOutputs = {}
+  if (largeBlob?.write) {
+    if (authenticator.supportsLargeBlob) {
+      largeBlobData.set(blobId, new Uint8Array(largeBlob.write as Uint8Array))
+    }
+    extensionResults.largeBlob = { written: !!authenticator.supportsLargeBlob }
+  } else if (largeBlob?.read && authenticator.supportsLargeBlob) {
+    const blob = largeBlobData.get(blobId)
+    extensionResults.largeBlob = blob ? { blob: toBuffer(blob) } : {}
+  }
   const prf = publicKey.extensions?.prf
   const input = prf?.eval?.first as Uint8Array | undefined
   const secondInput = prf?.eval?.second as Uint8Array | undefined
   if (!prf || !input || !authenticator.supportsPrf) {
-    return new FakePublicKeyCredential(toBuffer(rawId), {})
+    return new FakePublicKeyCredential(toBuffer(rawId), extensionResults)
   }
   const first = toBuffer(authenticator.prfOutput(new Uint8Array(input)))
   const second = authenticator.secondResult
@@ -171,6 +188,7 @@ async function fakeGet(options: CredentialRequestOptions) {
       ? toBuffer(authenticator.prfOutput(new Uint8Array(secondInput)))
       : undefined
   return new FakePublicKeyCredential(toBuffer(rawId), {
+    ...extensionResults,
     prf: { results: { first, ...(second && { second }) } }
   })
 }
@@ -307,6 +325,7 @@ describe('PasskeyAdapter', () => {
     vi.clearAllMocks()
     localStorageData = {}
     authenticator = { supportsPrf: true, prfOutput: defaultPrfOutput }
+    largeBlobData = new Map()
     algodAuthAddr = undefined
     algodAuthAddrs = {}
     algodError = undefined
@@ -318,6 +337,7 @@ describe('PasskeyAdapter', () => {
     vi.stubGlobal('localStorage', mockLocalStorage)
     vi.stubGlobal('navigator', { credentials })
     vi.stubGlobal('PublicKeyCredential', FakePublicKeyCredential)
+    vi.stubGlobal('indexedDB', new IDBFactory())
     vi.stubGlobal('location', { hostname: DOMAIN, host: HOST })
 
     const harness = createTestHarness(WALLET_ID)
@@ -405,7 +425,7 @@ describe('PasskeyAdapter', () => {
         residentKey: 'required',
         userVerification: 'required'
       })
-      expect(creation.extensions).toEqual({ prf: {} })
+      expect(creation.extensions).toEqual({ prf: {}, largeBlob: { support: 'preferred' } })
 
       expect(prfCalls()).toHaveLength(1)
       const scoped = prfCalls()[0].publicKey!.allowCredentials!
@@ -886,6 +906,388 @@ describe('PasskeyAdapter', () => {
 
       await wallet.signTransactions([makePayment(ADDRESS)])
       expect(bareCalls()[0].publicKey!.userVerification).toBe('required')
+    })
+  })
+
+  describe('session storage', () => {
+    const largeBlobOf = (call: CredentialRequestOptions) => call.publicKey!.extensions?.largeBlob
+    /** The vault entry the adapter writes, read with a vault of its own */
+    const storedEntry = () => new IndexedDbVault().getMeta(vaultId(ADDRESS))
+
+    it("keeps the key in the worker with 'memory', as with `session: true`", async () => {
+      const wallet = createWallet(accessor, { session: { storage: 'memory' } })
+      await wallet.connect()
+      expect(FakeKeyStore.instances[0].unlocked).toBe(true)
+      expect(await storedEntry()).toBeUndefined()
+
+      const reloaded = createWallet(accessor, { session: { storage: 'memory' } })
+      await reloaded.resumeSession()
+      expect(reloaded.isUnlocked).toBe(false)
+    })
+
+    describe("with 'indexeddb'", () => {
+      const options: PasskeyOptions = { session: { storage: 'indexeddb' } }
+
+      it('seals the PRF output on connect and terminates the worker after every request', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+
+        expect(prfCalls()).toHaveLength(1)
+        expect(wallet.isUnlocked).toBe(true)
+        expect(FakeKeyStore.instances[0].unlocked).toBe(false)
+        expect(FakeKeyStore.instances[0].options).toMatchObject({ idleTimeoutMs: 0, maxAgeMs: 0 })
+        expect(await storedEntry()).toMatchObject({
+          id: vaultId(ADDRESS),
+          extractable: false,
+          publicKey: loadRecord()!.publicKey
+        })
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(prfCalls()).toHaveLength(0)
+        expect(bareCalls()).toHaveLength(1)
+        expect(bareCalls()[0].publicKey!.userVerification).toBe('preferred')
+        expect(largeBlobOf(bareCalls()[0])).toBeUndefined()
+        expect(FakeKeyStore.instances.at(-1)!.unlocked).toBe(false)
+        expect(wallet.isUnlocked).toBe(true)
+      })
+
+      it('stays unlocked across a reload and signs with a presence prompt alone', async () => {
+        await createWallet(accessor, options).connect()
+        const onUnlock = vi.fn()
+        const reloaded = createWallet(accessor, { ...options, onUnlock })
+        await reloaded.resumeSession()
+        expect(reloaded.isUnlocked).toBe(true)
+        expect(onUnlock).toHaveBeenCalledTimes(1)
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await reloaded.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(prfCalls()).toHaveLength(0)
+        expect(bareCalls()).toHaveLength(1)
+
+        // `unlock` has nothing to do
+        getCalls = []
+        await reloaded.unlock()
+        expect(getCalls).toHaveLength(0)
+      })
+
+      it("signs with no prompt at all under a 'silent' policy", async () => {
+        const confirm = vi.fn(() => 'silent' as const)
+        const wallet = createWallet(accessor, { ...options, confirm })
+        await wallet.connect()
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(getCalls).toHaveLength(0)
+        expect(confirm).toHaveBeenCalledWith({ type: 'transactions', transactions: [txn] })
+      })
+
+      it("follows 'verify' with a fully verified prompt", async () => {
+        const wallet = createWallet(accessor, { ...options, confirm: () => 'verify' })
+        await wallet.connect()
+        getCalls = []
+
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(bareCalls()).toHaveLength(1)
+        expect(bareCalls()[0].publicKey!.userVerification).toBe('required')
+      })
+
+      it('forgets the sealed copy on lock, so the next signature runs a PRF ceremony', async () => {
+        const onLock = vi.fn()
+        const wallet = createWallet(accessor, { ...options, onLock })
+        await wallet.connect()
+
+        wallet.lock()
+        expect(wallet.isUnlocked).toBe(false)
+        expect(onLock).toHaveBeenCalledWith('lock')
+        await vi.waitFor(async () => expect(await storedEntry()).toBeUndefined())
+
+        getCalls = []
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(prfCalls()).toHaveLength(1)
+        expect(bareCalls()).toHaveLength(0)
+        expect(wallet.isUnlocked).toBe(true)
+        expect(await storedEntry()).toBeDefined()
+      })
+
+      it('forgets the sealed copy on disconnect', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+
+        await wallet.disconnect()
+        await vi.waitFor(async () => expect(await storedEntry()).toBeUndefined())
+      })
+
+      it('reports an entry that was evicted, and re-seals one with the next PRF ceremony', async () => {
+        const onLock = vi.fn()
+        const wallet = createWallet(accessor, { ...options, onLock })
+        await wallet.connect()
+        // Another tab locked, or the browser evicted the database
+        await new IndexedDbVault().remove(vaultId(ADDRESS))
+        getCalls = []
+
+        await expect(wallet.signTransactions([makePayment(ADDRESS)])).rejects.toMatchObject({
+          code: 'key-store-failed'
+        })
+        expect(bareCalls()).toHaveLength(1)
+        expect(wallet.isUnlocked).toBe(false)
+        expect(onLock).toHaveBeenCalledWith('key-store')
+
+        getCalls = []
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(prfCalls()).toHaveLength(1)
+        expect(wallet.isUnlocked).toBe(true)
+      })
+
+      it('rejects a sealed copy that derives another key', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        // A stale record from another account, with this one's entry
+        const record = JSON.parse(localStorageData[LOCAL_STORAGE_PASSKEY_KEY])
+        record.publicKey = algosdk.bytesToBase64(new Uint8Array(1793).fill(1))
+        localStorageData[LOCAL_STORAGE_PASSKEY_KEY] = JSON.stringify(record)
+
+        await expect(wallet.signTransactions([makePayment(ADDRESS)])).rejects.toMatchObject({
+          code: 'key-mismatch'
+        })
+        expect(wallet.isUnlocked).toBe(false)
+      })
+
+      it('keeps running in memory when the vault fails', async () => {
+        vi.stubGlobal('indexedDB', undefined)
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        expect(wallet.isUnlocked).toBe(false)
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(prfCalls()).toHaveLength(1)
+      })
+
+      it('expires after maxAgeMs, with the timer kept by the adapter', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+          const onLock = vi.fn()
+          const wallet = createWallet(accessor, {
+            session: { storage: 'indexeddb', maxAgeMs: 60_000 },
+            onLock
+          })
+          await wallet.connect()
+          expect(wallet.isUnlocked).toBe(true)
+
+          await vi.advanceTimersByTimeAsync(59_000)
+          expect(wallet.isUnlocked).toBe(true)
+          await vi.advanceTimersByTimeAsync(1_000)
+          expect(wallet.isUnlocked).toBe(false)
+          expect(onLock).toHaveBeenCalledWith('max-age')
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+
+      it('expires an idle session on resume', async () => {
+        await createWallet(accessor, {
+          session: { storage: 'indexeddb', idleTimeoutMs: 60_000 }
+        }).connect()
+
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000)
+        try {
+          const reloaded = createWallet(accessor, {
+            session: { storage: 'indexeddb', idleTimeoutMs: 60_000 }
+          })
+          await reloaded.resumeSession()
+          expect(reloaded.isUnlocked).toBe(false)
+          await vi.waitFor(async () => expect(await storedEntry()).toBeUndefined())
+        } finally {
+          now.mockRestore()
+        }
+      })
+
+      it('keeps a custom key store out of it', async () => {
+        const keyStore = new (WorkerKeyStore as unknown as new () => PasskeyKeyStore)()
+        const wallet = createWallet(accessor, { ...options, keyStore: () => keyStore })
+        await wallet.connect()
+
+        expect(keyStore.unlocked).toBe(true)
+        expect(await storedEntry()).toBeUndefined()
+      })
+    })
+
+    describe("with 'large-blob'", () => {
+      const options: PasskeyOptions = { session: { storage: 'large-blob' } }
+
+      beforeEach(() => {
+        authenticator.supportsLargeBlob = true
+      })
+
+      it('writes a key to the passkey on the first signature and reads it back after', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        expect(createCalls).toHaveLength(0)
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await wallet.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(prfCalls()).toHaveLength(0)
+        expect(bareCalls()).toHaveLength(1)
+        const write = largeBlobOf(bareCalls()[0])!.write as Uint8Array
+        expect(write).toHaveLength(32)
+        // Zeroed once the ceremony is over
+        expect(write).toEqual(new Uint8Array(32))
+        expect(largeBlobData.size).toBe(1)
+        expect([...largeBlobData.values()][0]).not.toEqual(new Uint8Array(32))
+
+        getCalls = []
+        const [again] = await wallet.signTransactions([txn])
+        expectValidSignature(again!, txn)
+        expect(bareCalls()).toHaveLength(1)
+        expect(largeBlobOf(bareCalls()[0])).toEqual({ read: true })
+        expect(prfCalls()).toHaveLength(0)
+      })
+
+      it('needs the blob after a reload too', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        await wallet.signTransactions([makePayment(ADDRESS)])
+
+        const reloaded = createWallet(accessor, options)
+        await reloaded.resumeSession()
+        expect(reloaded.isUnlocked).toBe(true)
+        getCalls = []
+
+        const txn = makePayment(ADDRESS)
+        const [signed] = await reloaded.signTransactions([txn])
+        expectValidSignature(signed!, txn)
+        expect(largeBlobOf(bareCalls()[0])).toEqual({ read: true })
+      })
+
+      it("turns a 'silent' confirmation into a presence prompt", async () => {
+        const wallet = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await wallet.connect()
+        getCalls = []
+
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(bareCalls()).toHaveLength(2)
+        expect(bareCalls().map((call) => call.publicKey!.userVerification)).toEqual([
+          'preferred',
+          'preferred'
+        ])
+        expect(largeBlobOf(bareCalls()[1])).toEqual({ read: true })
+      })
+
+      it('fails closed when the passkey no longer holds the blob', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        largeBlobData.clear()
+        getCalls = []
+
+        await expect(wallet.signTransactions([makePayment(ADDRESS)])).rejects.toMatchObject({
+          code: 'key-store-failed'
+        })
+        expect(wallet.isUnlocked).toBe(false)
+
+        getCalls = []
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(prfCalls()).toHaveLength(1)
+      })
+
+      it('zeroes the write key when the prompt is cancelled', async () => {
+        const wallet = createWallet(accessor, options)
+        await wallet.connect()
+        getCalls = []
+        authenticator.failWith = new DOMException('cancelled', 'NotAllowedError')
+
+        await expect(wallet.signTransactions([makePayment(ADDRESS)])).rejects.toMatchObject({
+          code: 'cancelled'
+        })
+        expect(largeBlobOf(bareCalls()[0])!.write).toEqual(new Uint8Array(32))
+        // The sealed copy is still there for the next attempt
+        expect(wallet.isUnlocked).toBe(true)
+      })
+
+      it("falls back to 'indexeddb' with a provider that declines the write", async () => {
+        authenticator.supportsLargeBlob = false
+        const wallet = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await wallet.connect()
+        getCalls = []
+
+        // The one attempt, with the prompt the write needs
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(bareCalls()).toHaveLength(1)
+        expect(largeBlobOf(bareCalls()[0])).toHaveProperty('write')
+        expect(largeBlobData.size).toBe(0)
+
+        getCalls = []
+        await wallet.signTransactions([makePayment(ADDRESS)])
+        expect(getCalls).toHaveLength(0)
+
+        // And not asked again after a reload
+        const reloaded = createWallet(accessor, { ...options, confirm: () => 'silent' })
+        await reloaded.resumeSession()
+        await reloaded.signTransactions([makePayment(ADDRESS)])
+        expect(getCalls).toHaveLength(0)
+      })
+    })
+
+    it('uses a custom vault from the factory', async () => {
+      const vault = new IndexedDbVault({ dbName: 'custom' })
+      const factory = vi.fn(() => vault)
+      const put = vi.spyOn(vault, 'put')
+      const use = vi.spyOn(vault, 'use')
+      const remove = vi.spyOn(vault, 'remove')
+      const wallet = createWallet(accessor, { session: { storage: factory } })
+
+      await wallet.connect()
+      expect(factory).toHaveBeenCalledTimes(1)
+      expect(put).toHaveBeenCalledWith(vaultId(ADDRESS), {
+        kind: 'bytes',
+        bytes: expect.any(Uint8Array)
+      })
+      // The adapter handed the vault its only copy, zeroed by `put`
+      expect(put.mock.calls[0][1].bytes).toEqual(new Uint8Array(32))
+      expect(await storedEntry()).toBeUndefined()
+
+      await wallet.signTransactions([makePayment(ADDRESS)])
+      expect(use).toHaveBeenCalledTimes(1)
+      expect(use.mock.calls[0][1]).toEqual({
+        request: undefined,
+        largeBlob: undefined,
+        largeBlobWritten: undefined
+      })
+
+      wallet.lock()
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(vaultId(ADDRESS)))
+    })
+
+    it('works without extensions on the vault', async () => {
+      const inner = new IndexedDbVault()
+      const vault: PasskeyVault = {
+        put: (id, material) => inner.put(id, material),
+        use: (id, context, callback) => inner.use(id, context, callback),
+        remove: (id) => inner.remove(id),
+        getMeta: (id) => inner.getMeta(id),
+        putMeta: (key) => inner.putMeta(key)
+      }
+      const wallet = createWallet(accessor, { session: { storage: () => vault } })
+      await wallet.connect()
+      getCalls = []
+
+      const txn = makePayment(ADDRESS)
+      const [signed] = await wallet.signTransactions([txn])
+      expectValidSignature(signed!, txn)
+      expect(bareCalls()).toHaveLength(1)
+      expect(largeBlobOf(bareCalls()[0])).toBeUndefined()
     })
   })
 

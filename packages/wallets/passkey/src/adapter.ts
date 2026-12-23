@@ -15,9 +15,13 @@
  *   `exportRecoveryPhrase` and a way to move to a wallet. See the README.
  * - Only public data is persisted: the credential ID, public key, address
  *   salt and address, and the addresses of accounts rekeyed to it. Never the
- *   PRF output, the entropy or the private key.
+ *   PRF output, the entropy or the private key, unless the app opts in to a
+ *   `session.storage`: then the PRF output is sealed in IndexedDB under a
+ *   non-extractable key (`'indexeddb'`), or under that and a key held in the
+ *   passkey's largeBlob (`'large-blob'`), until the session locks.
  * - The private key lives in a dedicated worker, never on the main thread.
- *   Without `session`, the worker is terminated after every request.
+ *   Without `session`, or with a `session.storage`, the worker is terminated
+ *   after every request.
  * - Accounts rekeyed to the passkey account (`addRekeyedAccount`) are signed
  *   for by the same key, so they share its trust boundary.
  * - With `appSecret`, the same ceremonies also give the app a 32-byte secret
@@ -54,6 +58,13 @@ import { PasskeyError } from './errors'
 import { icon } from './icon'
 import { WorkerKeyStore, type PasskeyKeyStore, type WorkerKeyStoreLockReason } from './key-store'
 import {
+  createVault,
+  vaultId,
+  type PasskeyVault,
+  type PasskeyVaultContext,
+  type PasskeyVaultKey
+} from './vault'
+import {
   canonicalAddress,
   loadRecord,
   removeRecord,
@@ -61,7 +72,13 @@ import {
   type PasskeyRecord,
   type RekeyedAccount
 } from './record'
-import { assertUser, createPasskey, evaluatePrf, type PrfResult } from './webauthn'
+import {
+  assertUser,
+  createPasskey,
+  evaluatePrf,
+  type AssertUserResult,
+  type PrfResult
+} from './webauthn'
 
 const ICON = `data:image/svg+xml;base64,${btoa(icon)}`
 
@@ -98,7 +115,7 @@ export interface PasskeyAppSecretOptions {
 
 /**
  * Why an unlocked session locked:
- * - `idle`, `max-age`: the built-in key store's timeouts
+ * - `idle`, `max-age`: the session's timeouts
  * - `hidden`: the page was hidden, with `lockWhenHidden`
  * - `lock`: the app called `lock()`
  * - `disconnect`: the wallet disconnected
@@ -109,9 +126,31 @@ export type PasskeyLockReason =
   WorkerKeyStoreLockReason | 'hidden' | 'lock' | 'disconnect' | 'connect'
 
 export interface PasskeySessionOptions {
-  /** Lock the session after this long without a signature; 0 never locks it. Default: 15 minutes */
+  /**
+   * Where the key is kept between signatures (see the README's "Session
+   * storage"):
+   * - `'memory'`: in the worker, until the page reloads
+   * - `'indexeddb'`: the PRF output, sealed under a non-extractable key in
+   *   IndexedDB, so the session survives reloads; each signature is confirmed
+   *   per `confirm`
+   * - `'large-blob'`: as `'indexeddb'`, and the key that opens the entry is
+   *   kept in the passkey's largeBlob, so each signature needs a passkey
+   *   prompt (a `'silent'` confirmation becomes `'presence'`). Falls back to
+   *   `'indexeddb'` with providers that don't support largeBlob.
+   * - a function returning a `PasskeyVault`, e.g. a keystore-web driver
+   *
+   * Default: `'memory'`
+   */
+  storage?: PasskeyStorage
+  /**
+   * Lock the session after this long without a signature; 0 never locks it.
+   * Default: 15 minutes, or 0 with a `storage` other than `'memory'`
+   */
   idleTimeoutMs?: number
-  /** Lock the session this long after it unlocks, however active it is; 0 sets no limit. Default: 1 hour */
+  /**
+   * Lock the session this long after it unlocks, however active it is; 0 sets
+   * no limit. Default: 1 hour, or 0 with a `storage` other than `'memory'`
+   */
   maxAgeMs?: number
   /**
    * Lock the session when the page is hidden, e.g. the user switches tabs or
@@ -121,6 +160,9 @@ export interface PasskeySessionOptions {
    */
   lockWhenHidden?: boolean | (() => boolean)
 }
+
+/** See `PasskeySessionOptions.storage` */
+export type PasskeyStorage = 'memory' | 'indexeddb' | 'large-blob' | (() => PasskeyVault)
 
 export interface PasskeyOptions {
   /**
@@ -143,8 +185,9 @@ export interface PasskeyOptions {
    * Keep the key unlocked between signatures, so only the first signature
    * (or `connect`) runs a PRF ceremony with full user verification; later ones
    * are confirmed per `confirm`. The key is held in a dedicated worker until
-   * the idle timeout, the maximum age, `disconnect` or a page reload. Default:
-   * `false`, a PRF ceremony for every request.
+   * the idle timeout, the maximum age, `disconnect` or a page reload, unless
+   * `storage` keeps it across reloads. Default: `false`, a PRF ceremony for
+   * every request.
    */
   session?: boolean | PasskeySessionOptions
   /**
@@ -167,7 +210,9 @@ export interface PasskeyOptions {
   /**
    * Replaces the built-in worker key store, e.g. to keep a session across page
    * reloads. The adapter treats a custom key store as a session: it never
-   * locks it after signing, only on `disconnect`. May be called more than once.
+   * locks it after signing, only on `disconnect`, and `session.storage` is
+   * not used, as the key store holds the key itself. May be called more than
+   * once.
    */
   keyStore?: () => PasskeyKeyStore
   /**
@@ -233,6 +278,17 @@ async function sha256(data: Uint8Array): Promise<Uint8Array> {
 
 export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
   private keyStore: PasskeyKeyStore | null = null
+  /** Where a `session.storage` other than `'memory'` keeps the sealed PRF output */
+  private vault: PasskeyVault | null = null
+  private vaultUnavailable = false
+  /** The vault entry holding the connected account's sealed PRF output, if any */
+  private enrolledId: string | null = null
+  private enrolledMeta: PasskeyVaultKey | null = null
+  /** The session timeouts, kept by the adapter when the vault keeps the key */
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private maxAgeTimer: ReturnType<typeof setTimeout> | null = null
+  /** Removals in flight, so a new entry isn't written before the old one is gone */
+  private vaultCleanup: Promise<void> = Promise.resolve()
   /** Signing requests in progress; hiding the page doesn't lock in the middle of one */
   private activeRequests = 0
   /** Whether the session was unlocked when `onLock`/`onUnlock` last checked */
@@ -311,6 +367,148 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     return typeof session === 'object' ? session : {}
   }
 
+  private get storage(): PasskeyStorage {
+    return this.sessionOptions.storage ?? 'memory'
+  }
+
+  /**
+   * True when the PRF output is sealed in a vault between requests, not held
+   * by the worker. A custom `keyStore` holds the key itself, so no vault then.
+   */
+  private get usesVault(): boolean {
+    return !!this.options.session && !this.options.keyStore && this.storage !== 'memory'
+  }
+
+  /** The vault, or `undefined` without one or when it can't be created (the session then runs in memory) */
+  private getVault(): PasskeyVault | undefined {
+    if (!this.usesVault || this.vaultUnavailable) return undefined
+    if (!this.vault) {
+      const storage = this.storage as Exclude<PasskeyStorage, 'memory'>
+      try {
+        this.vault = createVault(storage)
+      } catch (error: any) {
+        this.vaultUnavailable = true
+        this.logger.error('Error creating the session storage:', error.message)
+      }
+    }
+    return this.vault ?? undefined
+  }
+
+  private clearEnrollmentTimers(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    if (this.maxAgeTimer) clearTimeout(this.maxAgeTimer)
+    this.idleTimer = null
+    this.maxAgeTimer = null
+  }
+
+  private armEnrollmentTimers(): void {
+    this.clearEnrollmentTimers()
+    const metadata = this.enrolledMeta?.metadata
+    if (!this.enrolledId || !metadata) return
+
+    const { idleTimeoutMs = 0, maxAgeMs = 0 } = this.sessionOptions
+    const now = Date.now()
+    const createdAt = typeof metadata.createdAt === 'number' ? metadata.createdAt : now
+    const usedAt = typeof metadata.usedAt === 'number' ? metadata.usedAt : createdAt
+    if (maxAgeMs > 0) {
+      this.maxAgeTimer = setTimeout(
+        () => this.expireEnrollment('max-age'),
+        Math.max(0, createdAt + maxAgeMs - now)
+      )
+    }
+    if (idleTimeoutMs > 0) {
+      this.idleTimer = setTimeout(
+        () => this.expireEnrollment('idle'),
+        Math.max(0, usedAt + idleTimeoutMs - now)
+      )
+    }
+  }
+
+  private expireEnrollment(reason: 'idle' | 'max-age'): void {
+    if (!this.enrolledId) return
+    this.logger.info(`Session locked (${reason})`)
+    this.dropKey()
+    this.reportSession(reason)
+  }
+
+  /** Drop the key wherever it's held: the key store, the vault's sealed copy, and the app secret */
+  private dropKey(): void {
+    this.keyStore?.lock()
+    this.clearEnrollmentTimers()
+    const id = this.enrolledId
+    this.enrolledId = null
+    this.enrolledMeta = null
+    if (id && this.vault) {
+      const vault = this.vault
+      this.vaultCleanup = this.vaultCleanup
+        .then(() => vault.remove(id))
+        .catch((error: any) => {
+          this.logger.error('Error removing the stored session:', error.message)
+        })
+    }
+    this.dropAppSecret()
+  }
+
+  /**
+   * Seal the PRF output in the vault, so the next request opens it with an
+   * approval prompt instead of a PRF ceremony. Takes `entropy` and zeroes it.
+   * A vault that fails leaves the session in memory for this request, and
+   * the next one runs a PRF ceremony: slower, never less safe.
+   */
+  private async enrollKey(
+    record: PasskeyRecord,
+    entropy: Uint8Array,
+    publicKey: Uint8Array
+  ): Promise<void> {
+    const vault = this.getVault()
+    if (!vault) {
+      entropy.fill(0)
+      return
+    }
+
+    const id = vaultId(record.address)
+    try {
+      await this.vaultCleanup
+      const key = await vault.put(id, { kind: 'bytes', bytes: entropy })
+      const now = Date.now()
+      key.publicKey = new Uint8Array(publicKey)
+      key.metadata = { ...key.metadata, createdAt: now, usedAt: now }
+      await vault.putMeta(key)
+      this.enrolledId = id
+      this.enrolledMeta = key
+      this.armEnrollmentTimers()
+    } catch (error: any) {
+      // `put` zeroes the entropy however it ends; make sure of it if a custom vault threw first
+      entropy.fill(0)
+      this.logger.error('Error storing the session:', error.message)
+      this.enrolledId = null
+      this.enrolledMeta = null
+      try {
+        await vault.remove(id)
+      } catch (removeError: any) {
+        this.logger.error('Error removing the stored session:', removeError.message)
+      }
+    }
+  }
+
+  /** Note a signature in the vault entry, for the idle timeout after a reload */
+  private async recordVaultUse(): Promise<void> {
+    if (!this.enrolledMeta || !this.enrolledId) return
+    const vault = this.getVault()
+    if (!vault) return
+    const key: PasskeyVaultKey = {
+      ...this.enrolledMeta,
+      metadata: { ...this.enrolledMeta.metadata, usedAt: Date.now() }
+    }
+    try {
+      await vault.putMeta(key)
+      this.enrolledMeta = key
+      this.armEnrollmentTimers()
+    } catch (error: any) {
+      this.logger.error('Error updating the stored session:', error.message)
+    }
+  }
+
   private get lockWhenHidden(): boolean {
     const { lockWhenHidden } = this.sessionOptions
     if (!this.isSession) return false
@@ -327,7 +525,8 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
   private createKeyStore(): PasskeyKeyStore {
     if (this.options.keyStore) return this.options.keyStore()
 
-    const session = !!this.options.session
+    // With a vault the worker is terminated after every request; the adapter keeps the timeouts
+    const session = !!this.options.session && !this.usesVault
     const { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxAgeMs = DEFAULT_MAX_AGE_MS } =
       this.sessionOptions
     return new WorkerKeyStore({
@@ -347,7 +546,8 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
 
   /** Drop the key after a request, unless a session keeps it */
   private release(): void {
-    if (!this.isSession || this.isHidden()) this.keyStore?.lock()
+    if (this.usesVault || !this.isSession || this.isHidden()) this.keyStore?.lock()
+    if (this.isHidden()) this.dropKey()
     if (!this.isUnlocked) this.dropAppSecret()
   }
 
@@ -363,7 +563,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
   private onVisibilityChange = (): void => {
     // A passkey prompt can hide the page; a request in progress locks when it ends
     if (this.activeRequests === 0 && this.isHidden()) {
-      this.keyStore?.lock()
+      this.dropKey()
       this.reportSession('hidden')
     }
   }
@@ -410,6 +610,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     this.logger.info(args?.create ? 'Creating passkey...' : 'Connecting...')
 
     let result: PrfResult | undefined
+    let entropy: Uint8Array | undefined
     try {
       // The first ceremony starts before any await (WebKit drops the user gesture)
       if (args?.create) {
@@ -424,13 +625,10 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
         result = await evaluatePrf({ rpId, prfInput: input, secondInput })
       }
 
-      this.keyStore?.lock()
-      this.dropAppSecret()
+      this.dropKey()
       const keyStore = this.getKeyStore()
+      entropy = this.usesVault ? new Uint8Array(result.prf) : undefined
       const publicKey = await keyStore.unlock(result.prf)
-      this.release()
-      this.holdAppSecret(result.second)
-      result.second = undefined
 
       const { address, salt } = algosdk.addressFromPQKey(algosdk.FALCON_1024_SCHEME, publicKey)
       // Accounts rekeyed to this passkey account stay with it when it signs in again
@@ -446,6 +644,13 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
         rekeyedAccounts: previous?.address === address.toString() ? previous.rekeyedAccounts : []
       }
       saveRecord(record)
+      if (entropy) {
+        await this.enrollKey(record, entropy, publicKey)
+        entropy = undefined
+      }
+      this.release()
+      this.holdAppSecret(result.second)
+      result.second = undefined
 
       const walletAccount = this.ownAccount(record)
       const accounts = [
@@ -464,10 +669,10 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       this.logger.info('Connected successfully', walletState)
       return accounts
     } catch (error: any) {
+      entropy?.fill(0)
       result?.prf.fill(0)
       result?.second?.fill(0)
-      this.keyStore?.lock()
-      this.dropAppSecret()
+      this.dropKey()
       this.reportSession('connect')
       this.logger.error('Error connecting:', error.message)
       throw error
@@ -476,7 +681,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
 
   public disconnect = async (): Promise<void> => {
     this.logger.info('Disconnecting...')
-    this.keyStore?.lock()
+    this.dropKey()
     this.reportSession('disconnect')
     this.keyStore = null
     removeRecord()
@@ -508,6 +713,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
     }
 
     this.syncAccounts(record)
+    if (this.usesVault) await this.restoreEnrollment(record)
     this.logger.info('Session resumed')
     void this.verifyRekeyedAccounts(record)
   }
@@ -523,6 +729,35 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       record.context === this.context &&
       walletState.accounts.some((account) => account.address === record.address)
     )
+  }
+
+  private async restoreEnrollment(record: PasskeyRecord): Promise<void> {
+    const vault = this.getVault()
+    if (!vault) return
+    const id = vaultId(record.address)
+    try {
+      const key = await vault.getMeta(id)
+      if (!key) return
+      this.enrolledId = id
+      this.enrolledMeta = key
+      const metadata = key.metadata ?? {}
+      const now = Date.now()
+      const { idleTimeoutMs = 0, maxAgeMs = 0 } = this.sessionOptions
+      const createdAt = typeof metadata.createdAt === 'number' ? metadata.createdAt : now
+      const usedAt = typeof metadata.usedAt === 'number' ? metadata.usedAt : createdAt
+      if (maxAgeMs > 0 && now - createdAt >= maxAgeMs) {
+        this.expireEnrollment('max-age')
+        return
+      }
+      if (idleTimeoutMs > 0 && now - usedAt >= idleTimeoutMs) {
+        this.expireEnrollment('idle')
+        return
+      }
+      this.armEnrollmentTimers()
+      this.reportSession('connect')
+    } catch (error: any) {
+      this.logger.error('Could not restore passkey session:', error.message)
+    }
   }
 
   private requireRecord(): PasskeyRecord {
@@ -770,9 +1005,12 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
 
   // ---------- Session ----------------------------------------------- //
 
-  /** True when the key is unlocked, so the next signature needs no PRF ceremony */
+  /**
+   * True when the key is unlocked (held by the key store, or sealed in the
+   * session storage), so the next signature needs no PRF ceremony
+   */
   public get isUnlocked(): boolean {
-    return this.keyStore?.unlocked ?? false
+    return (this.keyStore?.unlocked ?? false) || this.enrolledId !== null
   }
 
   /**
@@ -801,11 +1039,11 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
   }
 
   /**
-   * Drops the key. The account stays connected; the next signature (or
-   * `unlock`) runs a PRF ceremony.
+   * Drops the key, and the session storage's sealed copy of it. The account
+   * stays connected; the next signature (or `unlock`) runs a PRF ceremony.
    */
   public lock = (): void => {
-    this.keyStore?.lock()
+    this.dropKey()
     this.reportSession('lock')
   }
 
@@ -823,14 +1061,17 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       secondInput: this.appSecretInput,
       credentialId: record.credentialId
     })
+    const entropy = this.usesVault ? new Uint8Array(prf) : undefined
     let publicKey: Uint8Array
     try {
       publicKey = await keyStore.unlock(prf)
     } catch (error) {
+      entropy?.fill(0)
       second?.fill(0)
       throw error
     }
     if (!bytesEqual(publicKey, record.publicKey)) {
+      entropy?.fill(0)
       second?.fill(0)
       keyStore.lock()
       this.dropAppSecret()
@@ -839,6 +1080,7 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
         'This passkey derived a different key than the connected account. Disconnect and connect again.'
       )
     }
+    if (entropy) await this.enrollKey(record, entropy, publicKey)
     this.holdAppSecret(second)
   }
 
@@ -849,7 +1091,11 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
    */
   private async authorize(request: PasskeySigningRequest, record: PasskeyRecord): Promise<void> {
     const keyStore = this.getKeyStore()
-    if (!keyStore.unlocked) return this.unlockKey(record)
+    if (!keyStore.unlocked) {
+      const id = vaultId(record.address)
+      const vault = this.enrolledId === id ? this.getVault() : undefined
+      return vault ? this.restoreKey(request, record, vault, id) : this.unlockKey(record)
+    }
 
     const confirmation = this.options.confirm?.(request) ?? 'presence'
     if (confirmation === 'silent') return
@@ -859,6 +1105,69 @@ export class PasskeyAdapter extends BaseWallet<PasskeyOptions> {
       // Anything but an explicit 'presence' gets full verification
       userVerification: confirmation === 'presence' ? 'preferred' : 'required'
     })
+  }
+
+  /**
+   * Unlock the key from the vault's sealed copy, confirmed per `confirm`. A
+   * vault that needs the passkey's largeBlob turns `'silent'` into a presence
+   * prompt: the blob only comes with a ceremony. Starts its prompt before any
+   * await. A copy that can't be opened is forgotten, so the next request runs
+   * a PRF ceremony and seals a new one.
+   */
+  private async restoreKey(
+    request: PasskeySigningRequest,
+    record: PasskeyRecord,
+    vault: PasskeyVault,
+    id: string
+  ): Promise<void> {
+    const keyStore = this.getKeyStore()
+    const extension = vault.extensions?.(id)
+    const blobKey =
+      extension?.largeBlob && 'write' in extension.largeBlob ? extension.largeBlob.write : undefined
+    let confirmation = this.options.confirm?.(request) ?? 'presence'
+    if (extension?.largeBlob && confirmation === 'silent') confirmation = 'presence'
+
+    let assertion: AssertUserResult | undefined
+    try {
+      if (confirmation !== 'silent') {
+        assertion = await assertUser({
+          rpId: record.rpId,
+          credentialId: record.credentialId,
+          userVerification: confirmation === 'presence' ? 'preferred' : 'required',
+          largeBlob: extension?.largeBlob
+        })
+      }
+
+      const context: PasskeyVaultContext = {
+        request: extension,
+        largeBlob: assertion?.largeBlob,
+        largeBlobWritten: assertion?.largeBlobWritten
+      }
+      let publicKey: Uint8Array
+      try {
+        publicKey = await vault.use(id, context, (bytes) => keyStore.unlock(bytes))
+      } catch (error: any) {
+        this.logger.error('Error opening the stored session:', error.message)
+        this.dropKey()
+        throw new PasskeyError(
+          'key-store-failed',
+          'The stored passkey session could not be opened. Try again to unlock with the passkey.',
+          { cause: error }
+        )
+      }
+      if (!bytesEqual(publicKey, record.publicKey)) {
+        this.dropKey()
+        throw new PasskeyError(
+          'key-mismatch',
+          'The stored session derived a different key than the connected account. Disconnect and connect again.'
+        )
+      }
+      await this.recordVaultUse()
+    } finally {
+      // The vault zeroes both too, but not if the prompt failed before it ran
+      blobKey?.fill(0)
+      assertion?.largeBlob?.fill(0)
+    }
   }
 
   // ---------- Signing ----------------------------------------------- //

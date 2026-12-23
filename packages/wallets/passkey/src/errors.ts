@@ -18,7 +18,7 @@ export type PasskeyErrorCode =
    * provider didn't give the second PRF output (or gave the first for it)
    */
   | 'app-secret-unavailable'
-  /** The key store failed, e.g. the session worker was blocked by a CSP */
+  /** The key store or session storage failed, e.g. the worker was blocked by a CSP */
   | 'key-store-failed'
   | 'failed'
 

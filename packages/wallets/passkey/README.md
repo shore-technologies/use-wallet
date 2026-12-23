@@ -18,7 +18,7 @@ The key is derived inside your page, so your site is part of the account's trust
 - **Other sites can't reach it.** Browsers bind a passkey to its domain, so another site can't derive this account, and this account gives no access to the user's other wallets.
 - **An unlocked session signs without a new key prompt.** Page scripts can request signatures through the adapter: silently if `confirm` returns `'silent'`, otherwise behind a passkey prompt. Getting the key itself always takes a fully verified prompt.
 - **Post-quantum is bounded by the passkey's custody.** The PRF itself is symmetric, but synced passkeys are protected by each provider's classical encryption, and the CTAP2 channel uses P-256. Hardware security keys that don't sync close more of that gap.
-- **Only public data is stored** (credential ID, public key, address, and the addresses and networks of [rekeyed accounts](#rekeyed-accounts)). The private key lives in a worker, never on the page's main thread, and is dropped on lock.
+- **Only public data is stored** (credential ID, public key, address, and the addresses and networks of [rekeyed accounts](#rekeyed-accounts)), unless you opt in to a [session storage](#session-storage). With one, the PRF output the key derives from is sealed in IndexedDB, and so lives as long as the session: a copy of the browser profile is then enough to derive the key (`'indexeddb'`), or enough together with a prompt on the passkey (`'large-blob'`). The private key lives in a worker, never on the page's main thread, and is dropped on lock.
 
 Tell users plainly whose account it is, for example: _"This account is created by and for example.com. Keep only what you need here, and move larger amounts to a wallet you control."_ For the same reason, the adapter names the account after its domain (`Passkey · example.com`).
 
@@ -67,11 +67,11 @@ Call `connect`, `signTransactions` and `signData` directly from the click handle
 | `rpName`    | the RP ID           | The name shown in passkey prompts                                                                                                        |
 | `context`   | `''`                | Separates this app's account from others on the same domain. No `:`; changing it changes the account.                                    |
 | `userName`  | `<rpName> account`  | The name new passkeys are saved under                                                                                                    |
-| `session`   | `false`             | Keep the key unlocked between signatures (see below). `true` or `{ idleTimeoutMs, maxAgeMs, lockWhenHidden }`.                           |
+| `session`   | `false`             | Keep the key unlocked between signatures (see below). `true` or `{ storage, idleTimeoutMs, maxAgeMs, lockWhenHidden }`.                  |
 | `confirm`   | `() => 'presence'`  | How to confirm each signature while a session is unlocked                                                                                |
 | `onLock`    | none                | Called with a reason when an unlocked session locks (see below)                                                                          |
 | `onUnlock`  | none                | Called when a locked session unlocks (see below)                                                                                         |
-| `keyStore`  | built-in worker     | Replace where the key is held (`PasskeyKeyStore`)                                                                                        |
+| `keyStore`  | built-in worker     | Replace where the key is held (`PasskeyKeyStore`). `session.storage` isn't used with it.                                                 |
 | `appSecret` | none                | `{ label }`: also give the app a 32-byte secret of its own, v5.4.0+ (see [App secret](#app-secret))                                      |
 
 The factory also accepts an optional `metadata` option to override the wallet's display name and icon.
@@ -80,16 +80,16 @@ The factory also accepts an optional `metadata` option to override the wallet's 
 
 Every passkey prompt that derives the key requires full user verification (biometric, PIN or system password), because the PRF output depends on it. Without `session`, every signing request runs one.
 
-With `session`, only the first request after connecting or reloading does. The key then stays in a dedicated worker until the session locks, and `confirm` decides how each later request is approved:
+With `session`, only the first request after connecting does, and after a reload too unless a [session storage](#session-storage) keeps the session. The key then stays in a dedicated worker until the session locks, and `confirm` decides how each later request is approved:
 
 - `'silent'`: no prompt
 - `'presence'`: a passkey prompt with `userVerification: 'preferred'`, which some providers satisfy with a tap
 - `'verify'`: a passkey prompt with full user verification
 
-A session locks on `disconnect`, on a page reload, and when any of these options says so:
+A session locks on `disconnect`, on a page reload (without a session storage), and when any of these options says so:
 
-- `idleTimeoutMs`: after this long without a signature. Default: 15 minutes.
-- `maxAgeMs`: this long after it unlocked, however active it is. Default: 1 hour.
+- `idleTimeoutMs`: after this long without a signature. Default: 15 minutes, or `0` with a session storage.
+- `maxAgeMs`: this long after it unlocked, however active it is. Default: 1 hour, or `0` with a session storage.
 - `lockWhenHidden`: when the page is hidden, e.g. the user switches tabs or apps. A signing request in progress finishes first. Default: `false`, because on phones, leaving the browser to copy an address means one more verified prompt. Pass a function to follow a setting the user can change.
 
 `0` turns off either timeout.
@@ -106,16 +106,54 @@ passkey({
 
 `confirm` must be synchronous: awaiting before the prompt would lose the user's tap on iOS.
 
+### Session storage
+
+By default the key is held in memory, so each page reload costs a fully verified prompt before the first signature, and with the default `confirm` the first signature after a reload takes two prompts on some flows: the PRF ceremony that unlocks, then the presence prompt that confirms. `session.storage` keeps the session across reloads instead, so every signature is one prompt of the same kind, or none under `'silent'`:
+
+| `storage`      | Where the PRF output is between requests                                                                                                                                              | What opens it                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `'memory'`     | In the worker, until the page reloads (the default)                                                                                                                                   | Nothing: it's held                                                                         |
+| `'indexeddb'`  | Sealed with AES-GCM under a non-extractable `CryptoKey`, both in one IndexedDB record                                                                                                 | Any script on the page, and a copy of the browser profile. `confirm` is a gate, not a lock |
+| `'large-blob'` | As `'indexeddb'`, sealed again under a 32-byte key the passkey keeps in its [largeBlob](https://w3c.github.io/webauthn/#sctn-large-blob-extension)                                    | A prompt on the passkey, which returns the blob. A profile copy alone can't                |
+| a function     | Wherever the `PasskeyVault` it returns keeps it, e.g. a [keystore-web](https://github.com/algorandfoundation/wallet-provider-extensions) driver (see [Custom vaults](#custom-vaults)) | Up to the vault                                                                            |
+
+```typescript
+passkey({ session: { storage: 'large-blob' } })
+```
+
+With a storage, `connect` (or the first signature) runs the PRF ceremony once and seals its output; the worker that holds the private key is terminated after every request, as without `session`, and re-derives the key from the sealed output each time. `isUnlocked` is true as long as the sealed copy is there, including right after a reload, and `unlock()` has nothing to do. `lock()`, `disconnect`, `lockWhenHidden` and the timeouts remove it, so the next request runs the PRF ceremony again and seals a new one. The timeouts default to `0` here: `idleTimeoutMs` and `maxAgeMs` are then kept by the adapter across reloads, counted from the entry's last signature and its creation.
+
+`'large-blob'` writes its key into the passkey at the first approval prompt after the entry is sealed, and reads it back at each one after that, so a prompt is a requirement of the cryptography, not of the adapter: `confirm: () => 'silent'` is treated as `'presence'`. Only iCloud Keychain and Google Password Manager store largeBlobs at the time of writing; a provider that declines the write (Windows Hello, 1Password, and security keys in most browsers) leaves the entry as `'indexeddb'` has it, isn't asked again until the next PRF ceremony, and `'silent'` is honoured. If that fallback isn't acceptable to you, use `'indexeddb'` and a `confirm` that never returns `'silent'`: the prompts are then the same on every provider.
+
+What changes in the [security model](#security-model):
+
+- **A copy of the profile opens an `'indexeddb'` entry.** The sealing key is non-extractable, but it's usable by any page on the origin, and by whoever copies the browser profile and runs it. The passkey only gates it when the page asks. `'large-blob'` closes that: the second key never touches the disk, and only the passkey's provider hands it out, after a prompt.
+- **Presence is a gate, not a lock, for `'indexeddb'`.** It proves the user tapped; a script that skips the adapter can read the entry without a tap. That was already true of an unlocked `session` with `'silent'`; now it holds across reloads too.
+- **The PRF stays the root.** Nothing in storage is needed to recover the account: an evicted or corrupted entry (Safari removes a site's storage after 7 days without a visit; browsers evict under pressure) costs one verified prompt, which seals a new entry. `signTransactions` throws `key-store-failed` and `onLock('key-store')` fires when an entry can't be opened; the next request runs the PRF ceremony.
+- **Tabs share the entry.** A `lock()` in one tab removes it for every tab: the next request in another tab throws `key-store-failed` once, and the one after runs the PRF ceremony.
+- **The [app secret](#app-secret) isn't stored.** It stays in memory, so after a reload `withAppSecret` runs one PRF ceremony, which also seals the key again.
+- **`exportRecoveryPhrase` is unchanged:** always a fresh, fully verified ceremony.
+
+#### Custom vaults
+
+`storage` also takes a function returning a `PasskeyVault`: an object with `put(id, { kind: 'bytes', bytes }, context?)`, `use(id, context, callback)`, `remove(id)`, `getMeta(id)`, `putMeta(key)`, and optionally `extensions(id)` and `ready`. That is the shape of keystore-core's `KeyStoreDriver`, so a keystore-web vault plugs in without a wrapper, as can any driver that seals bytes under an ID. `put` must zero the bytes it's given, and `use` must zero the bytes it passes to `callback` once the callback settles: dropping a reference doesn't clear memory. `extensions` is called synchronously before the prompt (WebKit drops the user's tap across an await), so it may not do I/O; the adapter zeroes any `write` key it returns once the prompt is over. The built-in `IndexedDbVault` is exported, with a `dbName` option, as are the `PasskeyVault*` types.
+
+```typescript
+import { IndexedDbVault } from '@txnlab/use-wallet-passkey'
+
+passkey({ session: { storage: () => new IndexedDbVault({ largeBlob: true, dbName: 'my-app' }) } })
+```
+
 ### Unlocking and locking
 
-After a page reload, the first signature runs the PRF ceremony. On iOS, that prompt only appears if `signTransactions` is called straight from the user's tap. If your flow awaits something first, such as fetching a quote or building the group, unlock the session on an earlier tap instead:
+After a page reload without a [session storage](#session-storage), the first signature runs the PRF ceremony. On iOS, that prompt only appears if `signTransactions` is called straight from the user's tap. If your flow awaits something first, such as fetching a quote or building the group, unlock the session on an earlier tap instead:
 
 ```typescript
 const wallet = manager.getWallet('passkey') as PasskeyAdapter
 
-wallet.isUnlocked // false after a reload or a lock
+wallet.isUnlocked // false after a lock, or after a reload without a session storage
 await wallet.unlock() // call from a click handler: one verified prompt
-wallet.lock() // drops the key; the account stays connected
+wallet.lock() // drops the key and any sealed copy; the account stays connected
 ```
 
 A session can also lock on its own, and a signature can unlock it. Pass `onLock` and `onUnlock` to keep your UI in step, e.g. to show an "Unlock" button:
@@ -128,7 +166,7 @@ passkey({
 })
 ```
 
-`onUnlock` is called once each time a locked session unlocks: on `connect`, `unlock()`, or a signature that ran the PRF ceremony. `onLock` is called once each time it locks: `'idle'` and `'max-age'` are the timeouts, `'hidden'` is `lockWhenHidden`, `'lock'` is your own `lock()` call, `'connect'` means a new `connect` replaced or dropped the session, and `'key-store'` means the key store dropped the key itself, e.g. because its worker failed. Without `session`, neither is called and `unlock()` does nothing.
+`onUnlock` is called once each time a locked session unlocks: on `connect`, `unlock()`, a signature that ran the PRF ceremony, or `resumeSession` finding a stored session. `onLock` is called once each time it locks: `'idle'` and `'max-age'` are the timeouts, `'hidden'` is `lockWhenHidden`, `'lock'` is your own `lock()` call, `'connect'` means a new `connect` replaced or dropped the session, and `'key-store'` means the key store dropped the key itself, e.g. because its worker failed, or a stored session couldn't be opened. Without `session`, neither is called and `unlock()` does nothing.
 
 ### User preferences
 
@@ -326,7 +364,7 @@ const seed = await wallet.withAppSecret(async (secret) => hkdf(secret, 'my-app/p
 - It's independent of the account's key and its recovery phrase: neither reveals the other. Nothing recovers the secret without the passkey, so back up what depends on it some other way.
 - The label is 1 to 128 characters of printable ASCII, with no `:`. Set it as a constant: changing it changes the secret.
 - One passkey has one secret per label, shared by its own account and its rekeyed accounts. Derive per account (e.g. with the address in the HKDF info) if each needs its own. `context` isn't part of it: adapters on the same RP ID that use the same label get the same secret.
-- Unlike the Falcon key, which stays in its worker, it's held on the main thread while the session is unlocked, so any script on the page can get it through `withAppSecret` then (subject to `confirm`). It's never persisted, and dropped (zeroed) whenever the adapter sees the key lock. A custom `keyStore` that locks itself can't tell the adapter, so the secret stays in memory until the next request or `lock()`, though it's never handed out while the key store is locked. After a reload, a custom key store that kept its key still needs one PRF ceremony for the secret. The bytes passed to the callback are a copy, zeroed once it settles.
+- Unlike the Falcon key, which stays in its worker, it's held on the main thread while the session is unlocked, so any script on the page can get it through `withAppSecret` then (subject to `confirm`). It's never persisted, not even by a [session storage](#session-storage), and dropped (zeroed) whenever the adapter sees the key lock. A custom `keyStore` that locks itself can't tell the adapter, so the secret stays in memory until the next request or `lock()`, though it's never handed out while the key store is locked. After a reload, a custom key store or a session storage that kept the key still needs one PRF ceremony for the secret. The bytes passed to the callback are a copy, zeroed once it settles.
 - `confirm` receives `{ type: 'app-secret' }` for it: an exhaustive `switch` over `PasskeySigningRequest` needs that case.
 - Without the option, ceremonies ask for `eval.first` alone, exactly as before. The account never changes, whatever the label.
 - A provider that leaves out the second output still signs in; `withAppSecret` then throws `app-secret-unavailable`. So does one that gives the first output for the second: that is the key's own entropy, which the adapter never hands out.
@@ -421,7 +459,7 @@ Without them, signing fails with a `PasskeyError` whose `code` is `key-store-fai
 
 ### Errors
 
-Failures throw a `PasskeyError` with a `code`: `cancelled`, `unsupported` (no WebAuthn, or an in-app browser), `prf-unsupported` (the provider lacks the PRF extension; Ledger Stax and Dashlane on Android are known cases), `invalid-rp-id`, `key-mismatch`, `not-connected`, `not-rekeyed` (`addRekeyedAccount`: the account isn't rekeyed to the passkey account), `app-secret-unavailable` (`withAppSecret`: no `appSecret` option, or the provider gave no second output), `key-store-failed` or `failed`. `signData` validation failures throw a `SignDataError` with an ARC-60 code.
+Failures throw a `PasskeyError` with a `code`: `cancelled`, `unsupported` (no WebAuthn, or an in-app browser), `prf-unsupported` (the provider lacks the PRF extension; Ledger Stax and Dashlane on Android are known cases), `invalid-rp-id`, `key-mismatch`, `not-connected`, `not-rekeyed` (`addRekeyedAccount`: the account isn't rekeyed to the passkey account), `app-secret-unavailable` (`withAppSecret`: no `appSecret` option, or the provider gave no second output), `key-store-failed` (the worker failed, or a [stored session](#session-storage) couldn't be opened; the next request runs the PRF ceremony) or `failed`. `signData` validation failures throw a `SignDataError` with an ARC-60 code.
 
 ## Falcon accounts
 

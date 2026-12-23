@@ -40,6 +40,7 @@
   "devDependencies": {
     "@txnlab/use-wallet": "workspace:*",
     "algosdk": "3.9.0",
+    "fake-indexeddb": "6.2.9",
     "falcon-1024": "0.2.0",
     "tsdown": "0.23.7",
     "typescript": "5.9.3"

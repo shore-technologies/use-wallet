@@ -80,7 +80,7 @@ export function createPasskey({
           requireResidentKey: true,
           userVerification: 'required'
         },
-        extensions: { prf: {} }
+        extensions: { prf: {}, largeBlob: { support: 'preferred' } }
       }
     })
   } catch (error) {
@@ -198,6 +198,12 @@ export interface AssertUserParams {
   rpId: string
   credentialId: Uint8Array
   userVerification: 'preferred' | 'required'
+  largeBlob?: { read: true } | { write: Uint8Array }
+}
+
+export interface AssertUserResult {
+  largeBlob?: Uint8Array
+  largeBlobWritten?: boolean
 }
 
 /**
@@ -208,30 +214,48 @@ export interface AssertUserParams {
 export function assertUser({
   rpId,
   credentialId,
-  userVerification
-}: AssertUserParams): Promise<void> {
+  userVerification,
+  largeBlob
+}: AssertUserParams): Promise<AssertUserResult> {
   let pending: Promise<Credential | null>
+  const write = largeBlob && 'write' in largeBlob ? copy(largeBlob.write) : undefined
   try {
     pending = getCredentials().get({
       publicKey: {
         challenge: randomBytes(32),
         rpId,
         userVerification,
-        allowCredentials: [{ type: 'public-key', id: copy(credentialId) }]
+        allowCredentials: [{ type: 'public-key', id: copy(credentialId) }],
+        extensions: largeBlob
+          ? { largeBlob: 'read' in largeBlob ? { read: true } : { write: write! } }
+          : undefined
       }
     })
   } catch (error) {
+    write?.fill(0)
     return Promise.reject(toPasskeyError(error))
   }
 
-  return pending.then(
-    (credential) => {
-      if (!(credential instanceof PublicKeyCredential)) {
-        throw new PasskeyError('cancelled', 'The passkey prompt was dismissed.')
+  return pending
+    .then(
+      (credential) => {
+        if (!(credential instanceof PublicKeyCredential)) {
+          throw new PasskeyError('cancelled', 'The passkey prompt was dismissed.')
+        }
+        const output = credential.getClientExtensionResults().largeBlob
+        let blob: Uint8Array | undefined
+        if (output?.blob) {
+          blob = copy(output.blob)
+          wipe(output.blob)
+        }
+        return {
+          largeBlob: blob,
+          largeBlobWritten: largeBlob && 'write' in largeBlob ? Boolean(output?.written) : undefined
+        }
+      },
+      (error) => {
+        throw toPasskeyError(error)
       }
-    },
-    (error) => {
-      throw toPasskeyError(error)
-    }
-  )
+    )
+    .finally(() => write?.fill(0))
 }
